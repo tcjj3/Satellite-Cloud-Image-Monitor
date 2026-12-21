@@ -93,7 +93,7 @@ docker run -d --restart always \
 早期项目文档使用过以下 Docker Hub 镜像：
 
 ```text
-ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
+sunwish/satellite_cloud_image_monitor_amd64:latest
 sunwish/satellite_cloud_image_monitor:v1.0.0
 ```
 
