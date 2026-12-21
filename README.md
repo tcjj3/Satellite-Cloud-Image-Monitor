@@ -8,6 +8,36 @@ SCIM用于从[国家卫星气象中心](http://www.nsmc.org.cn/nsmc/cn/home/inde
 
 *推荐采用Docker部署，若需同时采集多类云图数据，部署多个容器分别配置xmlURL参数即可。*
 
+## 可靠采集增强版
+
+当前代码在原有 XML 清单轮询、按日期归档和 Pushdeer 通知基础上，加入了面向长期无人值守采集的可靠性增强：
+
+- 统一 HTTP client，可配置 HTTP/HTTPS/SOCKS5 代理；
+- `.part` 临时文件与 HTTP `Range` / `If-Range` 断点续传；
+- 对服务器忽略 Range、`416 Requested Range Not Satisfiable` 等情况进行恢复处理；
+- 使用 `Content-Length` / `Content-Range` 与本地文件大小核对传输完整性；
+- JPEG EOI 与 PNG IEND 尾部校验，避免把截断图像提升为正式归档文件；
+- 同一进程内按 URL 去重并发下载任务，避免监控周期重叠产生重复采集；
+- 可配置单图下载重试次数，失败时保留 `.part` 供后续续传；
+- 对 XML/图像 URL 做协议规范化和安全的文件名解析。
+
+该增强版已用于长期运行的多产品卫星影像归档实例。实际部署可按不同 XML 产品启动多个独立容器，共享统一归档目录。生产环境的通知密钥、代理地址和其他私有部署参数不包含在仓库中。
+
+### 可靠下载状态机
+
+```text
+XML discovery
+    -> local archive check
+    -> per-URL in-process deduplication
+    -> existing .part?
+       -> Range / If-Range resume
+       -> server ignores Range: restart safely
+       -> 416 + local size == remote total: reconcile
+    -> size validation
+    -> JPEG/PNG tail validation
+    -> .part -> final promotion
+```
+
 ## 一、部署方式
 
 ### 1.1 构建运行
@@ -45,7 +75,7 @@ docker run -v /host/path:/app/archived satellite_cloud_image_monitor_amd64:lates
 | -xmlURL | 监控的云图XML地址，默认为FY-4B中国区域云图XML地址 | `http://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml` |
 | -checkCount | 每轮检查xml中的图像个数 | `5` |
 | -dateFormat | 存储目录按时间分级格式 | `2006/20060102/` |
-| -filterReg | 图像名过滤正则，匹配的图像名将被跳过检查和下载，且不占用checkCount个数 | `.*thumb.*` |
+| -filterReg | 图像名过滤正则，匹配的图像名将被跳过检查和下载，且不占用checkCount个数 | `.*thumb.*` |\n| -proxyURL | HTTP/HTTPS/SOCKS5 代理地址；为空时使用环境代理配置 | 空 |\n| -downloadRetries | 单张图像最大下载尝试次数；中断时保留 `.part` 供后续续传 | `9999999999999` |
 | -notifyBaseUrl | Pushdeer通知接口baseURL（例：`http://notify.example.com/message/`） | 空 |
 | -notifyKey | Pushdeer通知接口key | 空 |
 | -notifyPrefix | Pushdeer通知自定义前缀 | `[CloudMonitor]` |

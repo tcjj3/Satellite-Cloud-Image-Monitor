@@ -7,6 +7,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,18 +19,57 @@ var (
 	filterReg   = flag.String("filterReg", ".*thumb.*", "Image name filter regular expression")
 	updateDelay = 15 * time.Minute
 
-	// Pushdeer notify configuration
+	proxyURL        = flag.String("proxyURL", "", "Proxy URL, example: http://127.0.0.1:7890, socks5://127.0.0.1:7890")
+	downloadRetries = flag.Int("downloadRetries", 9999999999999, "Max retry count for each image download")
+
 	notifyBaseUrl = flag.String("notifyBaseUrl", "", "Pushdeer Notify Base URL")
 	notifyKey     = flag.String("notifyKey", "", "Pushdeer Notify Key")
 	notifyPrefix  = flag.String("notifyPrefix", "[CloudMonitor]", "Pushdeer notify title prefix")
 )
 
+var downloadingURLs = struct {
+	sync.Mutex
+	items map[string]struct{}
+}{
+	items: make(map[string]struct{}),
+}
+
+func tryMarkDownloading(rawURL string) bool {
+	downloadingURLs.Lock()
+	defer downloadingURLs.Unlock()
+
+	if _, exists := downloadingURLs.items[rawURL]; exists {
+		return false
+	}
+	downloadingURLs.items[rawURL] = struct{}{}
+	return true
+}
+
+func unmarkDownloading(rawURL string) {
+	downloadingURLs.Lock()
+	defer downloadingURLs.Unlock()
+	delete(downloadingURLs.items, rawURL)
+}
+
+func normalizeURL(rawURL string) string {
+	if strings.HasPrefix(rawURL, "//") {
+		return "https:" + rawURL
+	}
+	if strings.HasPrefix(rawURL, "http://") {
+		return "https://" + rawURL[len("http://"):]
+	}
+	return rawURL
+}
+
 func main() {
 	fmt.Println("Parsing flags...")
-
 	flag.Parse()
 
-	// 编译正则表达式
+	if err := configureHTTPClient(*proxyURL); err != nil {
+		fmt.Println("Error configuring HTTP client:", err)
+		os.Exit(1)
+	}
+
 	regex, err := regexp.Compile(*filterReg)
 	regEnable := true
 	if err != nil {
@@ -38,8 +78,7 @@ func main() {
 		notify(*notifyBaseUrl, *notifyKey, *notifyPrefix+" Error compiling filter regular expression", err.Error())
 	}
 
-	// 检查Pushdeer推送配置
-	if notifyBaseUrl != nil && *notifyBaseUrl != "" && notifyKey != nil && *notifyKey != "" {
+	if *notifyBaseUrl != "" && *notifyKey != "" {
 		fmt.Println("Pushdeer notify configuration is enabled. Test notification sent.")
 		notify(*notifyBaseUrl, *notifyKey, *notifyPrefix+" Startup successful.", "SCIM container is running.")
 	} else {
@@ -48,7 +87,6 @@ func main() {
 
 	fmt.Println("Running...")
 
-	// 获取云图列表，并记录checkCount范围内未下载的图像
 	for {
 		imgList, err := getImageList(*xmlURL)
 		if err != nil {
@@ -59,53 +97,59 @@ func main() {
 		}
 
 		downloadInfos := make([]DownloadInfo, 0)
-
 		checkedCount := 0
+
 		for i := 0; i < len(imgList.Images) && checkedCount < *checkCount; i++ {
 			image := imgList.Images[i]
 
-			// 按正则过滤特定名称图像
-			fileName := path.Base(image.URL)
+			fileName, err := imageFileNameFromURL(image.URL)
+			if err != nil {
+				fmt.Println("Error parsing image URL:", err)
+				continue
+			}
 			if regEnable && regex.MatchString(fileName) {
 				continue
 			}
 
-			// 检查图像是否已下载
 			localDir := path.Join(*outputDir, strings.Join(strings.Split(imgList.Name, " "), "-"), parseXMLTimeToTimePath(image.Time))
 			localFilePath := path.Join(localDir, fileName)
 
-			// 使用os.Stat检查文件是否存在
-			_, err := os.Stat(localFilePath)
-
-			// 若本地图像不存在则下载图像
+			_, err = os.Stat(localFilePath)
 			if os.IsNotExist(err) {
-				downloadInfos = append(downloadInfos, DownloadInfo{image.URL, localDir})
+				downloadInfos = append(downloadInfos, DownloadInfo{normalizeURL(image.URL), localDir})
+			} else if err != nil {
+				fmt.Println("Check local image failed:", err)
 			}
 
 			checkedCount++
 		}
 
-		// 下载checkCount范围内未下载的图像
+		startedCount := 0
 		fmt.Printf("Found %d new cloud image(s).\n", len(downloadInfos))
+
 		for _, downloadInfo := range downloadInfos {
+			if !tryMarkDownloading(downloadInfo.URL) {
+				fmt.Printf("Skip duplicate download task: %s\n", downloadInfo.URL)
+				continue
+			}
+
+			startedCount++
 			go func(info DownloadInfo) {
+				defer unmarkDownloading(info.URL)
+
 				fmt.Printf("Request %s\n", info.URL)
-				err := downloadImage(info.URL, info.LocalDir)
-				if err != nil {
+				if err := downloadImage(info.URL, info.LocalDir, *downloadRetries); err != nil {
 					fmt.Println("Error downloading image:", err)
-					notify(*notifyBaseUrl, *notifyKey, *notifyPrefix+" Error downloading image", "URL: "+info.URL+"\n\n"+"ERR: "+err.Error())
+					notify(*notifyBaseUrl, *notifyKey, *notifyPrefix+" Error downloading image", "URL: "+info.URL+"\n\nERR: "+err.Error())
 				}
 			}(downloadInfo)
 		}
 
-		// 打印信息
 		fmt.Print("Monitor is sleeping")
-		if len(downloadInfos) > 0 {
-			fmt.Print(" and starting download new image(s)")
+		if startedCount > 0 {
+			fmt.Printf(" and starting download %d new image(s)", startedCount)
 		}
 		fmt.Println(".")
-
-		// 等待下次更新
 		time.Sleep(updateDelay)
 	}
 }
