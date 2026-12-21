@@ -50,23 +50,54 @@ go build -o main
 ./main [可选参数]
 ```
 
-### 1.2 Docker部署
+### 1.2 Docker 部署（当前源码）
 
-#### STEP 1. 拉取镜像
+本仓库通过 GitHub Actions 对当前 `master` 源码执行测试，并构建 `linux/amd64` 与 `linux/arm64` 镜像发布到 GitHub Container Registry（GHCR）。
 
-```zsh
-docker pull sunwish/satellite_cloud_image_monitor_amd64:latest
+#### STEP 1. 拉取当前版本镜像
+
+```bash
+docker pull ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
 ```
-
-> arm64版本可拉取`sunwish/satellite_cloud_image_monitor:v1.0.0`
->
-> 理论上不再更新arm架构的镜像，如有更新需求烦请自行构建。
 
 #### STEP 2. 运行容器
 
-```zsh
-docker run -v /host/path:/app/archived sunwish/satellite_cloud_image_monitor_amd64:latest ./main [可选参数]
+```bash
+docker run -d --restart always \
+  --name scim \
+  -v /host/path:/app/archived \
+  ghcr.io/tcjj3/satellite-cloud-image-monitor:latest \
+  -checkCount 5
 ```
+
+当前镜像使用 `/app/main` 作为 ENTRYPOINT，因此镜像名后直接填写 SCIM 参数，不需要再次写 `./main`。
+
+### 1.3 从当前源码自行构建
+
+如果不使用 GHCR，也可以直接从当前 checkout 构建：
+
+```bash
+docker build -t satellite-cloud-image-monitor:local .
+```
+
+```bash
+docker run -d --restart always \
+  --name scim \
+  -v /host/path:/app/archived \
+  satellite-cloud-image-monitor:local \
+  -checkCount 5
+```
+
+### 1.4 上游历史预构建镜像
+
+早期项目文档使用过以下 Docker Hub 镜像：
+
+```text
+ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
+sunwish/satellite_cloud_image_monitor:v1.0.0
+```
+
+这些镜像属于上游项目的历史预构建产物，**不能假定包含本仓库当前的可靠采集增强功能**，例如代理配置、`.part`/Range 断点续传、完整性校验、`downloadRetries` 与 `updateInterval`。需要当前功能时，请使用本仓库 GHCR 镜像或从当前源码自行构建。
 
 ## 二、运行参数
 
@@ -152,8 +183,7 @@ Docker 多产品部署时，建议一个容器对应一个 XML 产品，并共�
 docker run -d --restart always \
   --name scim-fy4b-disk \
   -v /host/satellite_cloud_image:/app/archived \
-  sunwish/satellite_cloud_image_monitor_amd64:latest \
-  ./main \
+  ghcr.io/tcjj3/satellite-cloud-image-monitor:latest \
   -xmlURL "https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml" \
   -checkCount 10000 \
   -notifyPrefix "FY4B-disk"
@@ -217,13 +247,12 @@ XML 清单通常包含多个历史条目。此时可以临时扩大 `checkCount`
 ```yaml
 services:
   fy4b-china:
-    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    image: ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
     container_name: scim-fy4b-china
     restart: always
     volumes:
       - /host/satellite_cloud_image:/app/archived
     command:
-      - ./main
       - -xmlURL
       - https://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml
       - -checkCount
@@ -232,13 +261,12 @@ services:
       - "[FY4B-China]"
 
   fy4b-disk:
-    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    image: ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
     container_name: scim-fy4b-disk
     restart: always
     volumes:
       - /host/satellite_cloud_image:/app/archived
     command:
-      - ./main
       - -xmlURL
       - https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml
       - -checkCount
@@ -247,13 +275,12 @@ services:
       - "[FY4B-Disk]"
 
   fy3d-global:
-    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    image: ghcr.io/tcjj3/satellite-cloud-image-monitor:latest
     container_name: scim-fy3d-global
     restart: always
     volumes:
       - /host/satellite_cloud_image:/app/archived
     command:
-      - ./main
       - -xmlURL
       - https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY3D/GLOBAL.xml
       - -checkCount
