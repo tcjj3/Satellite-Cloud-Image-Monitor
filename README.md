@@ -65,7 +65,7 @@ docker pull sunwish/satellite_cloud_image_monitor_amd64:latest
 #### STEP 2. 运行容器
 
 ```zsh
-docker run -v /host/path:/app/archived satellite_cloud_image_monitor_amd64:latest ./main [可选参数]
+docker run -v /host/path:/app/archived sunwish/satellite_cloud_image_monitor_amd64:latest ./main [可选参数]
 ```
 
 ## 二、运行参数
@@ -152,7 +152,7 @@ Docker 多产品部署时，建议一个容器对应一个 XML 产品，并共�
 docker run -d --restart always \
   --name scim-fy4b-disk \
   -v /host/satellite_cloud_image:/app/archived \
-  satellite_cloud_image_monitor_amd64:latest \
+  sunwish/satellite_cloud_image_monitor_amd64:latest \
   ./main \
   -xmlURL "https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml" \
   -checkCount 10000 \
@@ -161,7 +161,149 @@ docker run -d --restart always \
 
 > 多实例共享归档目录时，建议各实例监控不同 XML 产品。程序的 URL 下载去重是**进程内**机制，不是跨容器分布式锁。
 
-## 三、XML清单
+## 三、多产品长期部署建议
+
+SCIM 的运行模型适合将每个 XML 产品视为一个独立采集单元：
+
+```text
+XML product A -> SCIM instance A --\
+XML product B -> SCIM instance B ----> shared archive root
+XML product C -> SCIM instance C --/
+```
+
+每个实例只负责自己的 XML 清单、下载状态和进程内去重；所有实例可以挂载同一个归档根目录。程序会在 `outputDir` 下继续按 XML 中的产品名称和日期建立目录，因此不同产品通常自然落入不同目录树。
+
+### 3.1 推荐的实例组织
+
+建议容器名称和通知前缀都显式包含产品身份，例如：
+
+| 用途 | 容器名示例 | 通知前缀示例 |
+| --- | --- | --- |
+| FY-4B 中国区域 | `scim-fy4b-china` | `[FY4B-China]` |
+| FY-4B 全圆盘 | `scim-fy4b-disk` | `[FY4B-Disk]` |
+| FY-3D 全球影像 | `scim-fy3d-global` | `[FY3D-Global]` |
+| FY-2H 圆盘图 | `scim-fy2h-disk` | `[FY2H-Disk]` |
+
+这样日志、容器状态和错误通知可以直接定位到具体采集任务。
+
+### 3.2 首次补采与稳定巡检
+
+长期部署建议分成两个阶段。
+
+**首次部署 / 停机后补采**
+
+XML 清单通常包含多个历史条目。此时可以临时扩大 `checkCount`：
+
+```bash
+./main -checkCount 10000
+```
+
+程序会跳过已经存在的最终文件，只下载本地缺失项目。因此较大的扫描窗口可以用于追赶 XML 当前仍保留的历史数据。
+
+**进入稳定巡检后**
+
+确认历史缺口已经补齐后，可把 `checkCount` 调回较小值，例如默认的 `5`，降低每轮无意义的目录检查量。轮询周期则根据产品更新频率设置，例如：
+
+```text
+-checkCount 5 -updateInterval 15m
+```
+
+如果单张图像下载可能超过一个轮询周期，同一进程内的 URL 去重会阻止该实例再次启动同 URL 的下载任务。
+
+### 3.3 Docker Compose 示例
+
+下面的模板展示多个采集实例共享同一归档目录。新增产品时复制一个 service 并修改 `container_name`、`xmlURL` 和 `notifyPrefix` 即可。
+
+```yaml
+services:
+  fy4b-china:
+    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    container_name: scim-fy4b-china
+    restart: always
+    volumes:
+      - /host/satellite_cloud_image:/app/archived
+    command:
+      - ./main
+      - -xmlURL
+      - https://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml
+      - -checkCount
+      - "5"
+      - -notifyPrefix
+      - "[FY4B-China]"
+
+  fy4b-disk:
+    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    container_name: scim-fy4b-disk
+    restart: always
+    volumes:
+      - /host/satellite_cloud_image:/app/archived
+    command:
+      - ./main
+      - -xmlURL
+      - https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml
+      - -checkCount
+      - "5"
+      - -notifyPrefix
+      - "[FY4B-Disk]"
+
+  fy3d-global:
+    image: sunwish/satellite_cloud_image_monitor_amd64:latest
+    container_name: scim-fy3d-global
+    restart: always
+    volumes:
+      - /host/satellite_cloud_image:/app/archived
+    command:
+      - ./main
+      - -xmlURL
+      - https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY3D/GLOBAL.xml
+      - -checkCount
+      - "5"
+      - -notifyPrefix
+      - "[FY3D-Global]"
+```
+
+如果需要显式代理，可在每个实例的 `command` 中加入 `-proxyURL`；如果代理地址或通知 key 属于私密配置，不建议直接写入公开的 Compose 文件，可使用本地环境变量、私有 override 文件或其他 secret 管理方式。
+
+### 3.4 共享归档与并发边界
+
+多实例共享一个宿主机归档目录是该项目的常见部署方式，但需要理解两个边界：
+
+- URL 去重锁只存在于**单个 SCIM 进程内部**；
+- 不同容器之间没有分布式锁，因此不要让多个实例同时监控同一个 XML 产品并写入同一目标目录。
+
+推荐拓扑是 **一个 XML 产品只有一个活动采集实例**，多个不同产品实例共享归档根目录。
+
+归档结构大致如下：
+
+```text
+/host/satellite_cloud_image/
+├── <product-name-A>/
+│   └── 2026/
+│       └── 20261222/
+├── <product-name-B>/
+│   └── 2026/
+│       └── 20261222/
+└── <product-name-C>/
+    └── 2026/
+        └── 20261222/
+```
+
+### 3.5 运维与恢复
+
+SCIM 的下载状态主要由文件系统本身承载：
+
+- 正式文件存在：认为该图像已完成，不重复下载；
+- `.part` 存在：下次发现该图像时尝试续传；
+- 容器重启：共享卷中的正式文件和 `.part` 均保留；
+- XML 暂时不可用：10 秒后重新请求；
+- 单张图像失败：按 `downloadRetries` 重试，最终失败时保留 partial；
+- 程序/主机中断：重新启动实例即可继续基于归档目录和 partial 状态工作。
+
+因此生产部署时，真正需要持久化的是 `/app/archived` 对应的宿主机目录，而不是容器自身文件系统。
+
+## 四、XML清单
+
+
 
 | 卫星 | 云图数据 | XML地址 |
 | --- | --- | --- |
