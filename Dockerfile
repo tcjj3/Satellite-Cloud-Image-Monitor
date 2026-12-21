@@ -1,32 +1,22 @@
-# 使用官方的Go镜像作为基础镜像
-FROM golang:latest
+FROM golang:1.23-bookworm AS builder
 
-LABEL maintainer="Sunwish <isunwish@gmail.com>"
-
-# 设置工作目录
 WORKDIR /build
+COPY go.mod ./
+COPY *.go ./
 
-# 复制Go程序源代码到工作目录
-COPY . /build
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/main .
 
-# 构建Go程序
-RUN go build -o main
+FROM debian:bookworm-slim
 
-#######################
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
-FROM ubuntu
-
-# 设置工作目录
 WORKDIR /app
+COPY --from=builder /out/main /app/main
 
-# 使用上层构建好的程序
-COPY --from=0 /build/main /app/main
-
-# 存储本地证书到镜像中
-ADD cacert.pem /etc/ssl/certs/
-
-# 挂载点
 VOLUME ["/app/archived"]
 
-# 入口程序
-CMD [ "./main" ]
+ENTRYPOINT ["/app/main"]
