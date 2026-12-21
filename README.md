@@ -68,17 +68,98 @@ docker pull sunwish/satellite_cloud_image_monitor_amd64:latest
 docker run -v /host/path:/app/archived satellite_cloud_image_monitor_amd64:latest ./main [可选参数]
 ```
 
-## 二、可选参数
+## 二、运行参数
+
+所有参数均为可选参数。可使用 `./main -h` 查看程序当前支持的参数。
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
-| -xmlURL | 监控的云图XML地址，默认为FY-4B中国区域云图XML地址 | `http://img.nsmc.org.cn/CLOUDIMAGE/FY4B/AGRI/GCLR/SEC/xml/FY4B-china-72h.xml` |
-| -checkCount | 每轮检查xml中的图像个数 | `5` |
-| -dateFormat | 存储目录按时间分级格式 | `2006/20060102/` |
-| -filterReg | 图像名过滤正则，匹配的图像名将被跳过检查和下载，且不占用checkCount个数 | `.*thumb.*` |\n| -proxyURL | HTTP/HTTPS/SOCKS5 代理地址；为空时使用环境代理配置 | 空 |\n| -downloadRetries | 单张图像最大下载尝试次数；中断时保留 `.part` 供后续续传 | `9999999999999` |
-| -notifyBaseUrl | Pushdeer通知接口baseURL（例：`http://notify.example.com/message/`） | 空 |
-| -notifyKey | Pushdeer通知接口key | 空 |
-| -notifyPrefix | Pushdeer通知自定义前缀 | `[CloudMonitor]` |
+| `-xmlURL` | 要轮询的国家卫星气象中心 XML 图像清单地址。一个进程/容器监控一个 XML 产品；同时采集多个产品时建议启动多个实例。 | FY-4B 中国区域云图 XML |
+| `-checkCount` | 每轮从 XML 清单头部最多检查的**未被 filterReg 过滤的图像条目数**。被过滤的条目不消耗此计数。增大该值可用于首次部署或补采历史条目。 | `5` |
+| `-dateFormat` | 使用 Go time layout 定义归档日期目录。XML 中的时间会按该格式生成子目录。 | `2006/20060102/` |
+| `-outputDir` | 归档根目录。实际文件位于 `<outputDir>/<XML产品名>/<dateFormat>/<filename>`。Docker 镜像默认工作目录为 `/app`，因此默认归档位置为 `/app/archived`。 | `./archived` |
+| `-filterReg` | 文件名过滤正则。匹配的条目跳过检查与下载，并且**不占用 checkCount**。正则无效时程序继续运行，但禁用过滤。 | `.*thumb.*` |
+| `-updateInterval` | XML 清单正常轮询周期，采用 Go duration 格式，例如 `30s`、`5m`、`1h`。XML 获取/解析失败时仍按程序内置逻辑 10 秒后重试。 | `15m` |
+| `-proxyURL` | 显式 HTTP 代理。支持 `http://`、`https://`、`socks5://`、`socks5h://`。为空时使用 Go 的环境代理规则（如 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`）。 | 空 |
+| `-downloadRetries` | 单张图像下载的最大尝试次数。每次失败后按 `attempt × 2s` 退避；已下载内容保留在 `.part` 中供后续 Range 续传。当前实现中设为 `0` 或负数会回退到近乎无限重试。 | `9999999999999` |
+| `-notifyBaseUrl` | Pushdeer 通知服务 base URL。仅当它和 `notifyKey` 同时非空时启用启动/错误通知。 | 空 |
+| `-notifyKey` | Pushdeer key。属于敏感配置，请通过运行环境传入，不要提交到仓库。 | 空 |
+| `-notifyPrefix` | 通知标题前缀，用于多容器部署时区分产品/实例。 | `[CloudMonitor]` |
+
+### 2.1 参数行为说明
+
+#### `checkCount` 与 `filterReg`
+
+程序从 XML 返回顺序的头部开始扫描，直到累计检查了 `checkCount` 个未被过滤的条目。已经存在于归档目录中的文件仍属于“已检查条目”，只是不会重新下载。因此：
+
+- 日常实时监控可使用较小的 `checkCount`；
+- 首次部署、停机后追赶或补采历史数据时，可临时增大该值；
+- `filterReg` 命中的缩略图等条目不会挤占 `checkCount`。
+
+#### 下载、重试与 `.part`
+
+下载不会直接写入最终文件名，而是先写入 `<filename>.part`：
+
+1. 若 `.part` 已存在，程序根据本地长度发送 HTTP `Range` 请求；
+2. 已获得 ETag/Last-Modified 时，后续续传使用 `If-Range`；
+3. 若服务器忽略 Range 并返回完整 `200`，程序丢弃旧 partial，从头安全重下，避免错误追加；
+4. 若返回 `416` 且远端总长度与本地 partial 长度一致，则在完整性校验通过后提升为正式文件；
+5. 使用 Content-Length/Content-Range 核对大小；JPEG 检查 EOI，PNG 检查 IEND；
+6. 只有校验通过后才执行 `.part -> final`；
+7. 达到重试上限后保留 `.part`，下次重新发现该图像时仍可继续续传。
+
+同一进程中，相同 URL 的下载任务还会被去重，防止下载时间超过轮询周期时重复启动同一任务。
+
+#### URL 规范化
+
+XML 中的图像 URL 在进入下载队列时会进行规范化：
+
+- `//host/path` → `https://host/path`
+- `http://host/path` → `https://host/path`
+- 已经是 HTTPS 的 URL 保持不变。
+
+文件名从 URL path 提取，不会把 query string 当作文件名的一部分。
+
+### 2.2 运行示例
+
+默认运行：
+
+```bash
+./main
+```
+
+采集指定产品，并扩大扫描窗口：
+
+```bash
+./main \
+  -xmlURL "https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml" \
+  -checkCount 10000 \
+  -notifyPrefix "FY4B-full-disk"
+```
+
+通过 SOCKS5 代理长期运行，并每 5 分钟轮询：
+
+```bash
+./main \
+  -proxyURL "socks5://127.0.0.1:1080" \
+  -updateInterval 5m \
+  -downloadRetries 100
+```
+
+Docker 多产品部署时，建议一个容器对应一个 XML 产品，并共享只读逻辑上的统一归档根目录。例如：
+
+```bash
+docker run -d --restart always \
+  --name scim-fy4b-disk \
+  -v /host/satellite_cloud_image:/app/archived \
+  satellite_cloud_image_monitor_amd64:latest \
+  ./main \
+  -xmlURL "https://img.nsmc.org.cn/PORTAL/NSMC/XML/FY4B/FY4B_AGRI_IMG_DISK_GCLR_NOM.xml" \
+  -checkCount 10000 \
+  -notifyPrefix "FY4B-disk"
+```
+
+> 多实例共享归档目录时，建议各实例监控不同 XML 产品。程序的 URL 下载去重是**进程内**机制，不是跨容器分布式锁。
 
 ## 三、XML清单
 
