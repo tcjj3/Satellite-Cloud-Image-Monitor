@@ -17,7 +17,7 @@ var (
 	dateFormat  = flag.String("dateFormat", "2006/20060102/", "Date directory path format")
 	outputDir   = flag.String("outputDir", "./archived", "Output directory path")
 	filterReg   = flag.String("filterReg", ".*thumb.*", "Image name filter regular expression")
-	updateDelay = 15 * time.Minute
+	updateInterval = flag.Duration("updateInterval", 15*time.Minute, "Monitor polling interval")
 
 	proxyURL        = flag.String("proxyURL", "", "Proxy URL, example: http://127.0.0.1:7890, socks5://127.0.0.1:7890")
 	downloadRetries = flag.Int("downloadRetries", 9999999999999, "Max retry count for each image download")
@@ -150,6 +150,6 @@ func main() {
 			fmt.Printf(" and starting download %d new image(s)", startedCount)
 		}
 		fmt.Println(".")
-		time.Sleep(updateDelay)
+		time.Sleep(*updateInterval)
 	}
 }
